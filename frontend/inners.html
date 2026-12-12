@@ -14,6 +14,28 @@
       <p id="session-banner" class="muted">加载会话…</p>
     </header>
     <div id="flash-bar" class="flash hidden"></div>
+
+    <section class="card">
+      <div class="card-head"><h2>作业核验详情（缺检边账）</h2><span id="job-audit-perf" class="muted"></span></div>
+      <div class="row">
+        <label>作业号<input id="job-ref" value="JOB-01" /></label>
+        <button type="button" id="btn-job-audit">查询核验详情</button>
+      </div>
+      <div id="job-audit-box" style="margin-top:10px">加载中…</div>
+    </section>
+
+    <section class="card" data-write-only>
+      <h2>登记底层空白成员</h2>
+      <p class="muted">登记后状态为“待检”，计入空白未检；在补齐为“核验通过”之前，展开报告与封存附页对该作业一律拒给通过态。</p>
+      <form id="blank-form" class="grid-form">
+        <label>对象号<input name="object_no" placeholder="如 OBJ-BLANK" required /></label>
+        <label>作业号<input name="job_no" value="JOB-01" required /></label>
+        <label>声明类型<input name="declared_type" value="负载袋" /></label>
+        <label>父引用<input name="parent_ref" value="1" /></label>
+        <button type="submit">登记为待检空白</button>
+      </form>
+    </section>
+
     <section class="card">
       <div class="card-head"><h2>在册数据</h2><button type="button" id="btn-refresh">刷新</button></div>
       <div id="data-table"></div>

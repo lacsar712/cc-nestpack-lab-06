@@ -52,6 +52,10 @@ def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
         except (TypeError, ValueError) as exc:
             raise ValueError(key + "必须是数字") from exc
     validate_status(TABLE, str(data.get("status") or ""))
+    # nestpack-06 封存附页闸门：缺检/不合格单一律不得被封存单提前圈号，
+    # 无论草稿还是正式盖章；不满足可引条件直接整单驳回。
+    from services import completeness
+    completeness.assert_seal_claim_allowed(str(data.get("rpt_no") or ""))
     data["created_at"] = now_iso()
     data["updated_at"] = now_iso()
     data["actor"] = actor or "system"

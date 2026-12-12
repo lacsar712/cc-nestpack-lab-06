@@ -21,10 +21,32 @@ def boot() -> None:
     ensure_users()
     ensure_db()
     seed_data()
+    # nestpack-06：启动即做一次账实核对，把历史假绿通过主行驳回、
+    # 把缺检单上提前圈占的封存影子单作废，保证三页账实一致。
+    from services import completeness
+    completeness.reconcile_ledger()
 
 
 def json_bytes(data, status: int = 200):
     return status, json.dumps(data, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8"
+
+
+def error_payload(exc: Exception) -> dict:
+    """ValueError 统一错误体；缺检闸门异常附带结构化审计，供三页同口径渲染。"""
+    payload = {"error": str(exc)}
+    audit = getattr(exc, "audit", None)
+    if audit:
+        payload["audit"] = {
+            "job_no": audit.get("job_no"),
+            "reason": audit.get("reason"),
+            "inner_total": audit.get("inner_total"),
+            "inner_ok": audit.get("inner_ok"),
+            "inner_unchecked": audit.get("inner_unchecked"),
+            "inner_bad": audit.get("inner_bad"),
+            "blank_members": audit.get("blank_members"),
+            "effective_status": audit.get("effective_status"),
+        }
+    return payload
 
 
 def html_bytes(name: str):
@@ -143,6 +165,59 @@ def handle(method: str, path: str, body: dict | None, cookies: dict, headers: di
         except PermissionError:
             return json_bytes({"error": "未登录"}, 401) + (None, None, None)
         return json_bytes(gate.seal_check(str((body or {}).get("rpt_no") or ""))) + (None, None, None)
+    if method == "GET" and path in ("/api/gate/report-detail", "/api/gate/report_detail", "/api/reports/detail"):
+        try:
+            require_login(req)
+        except PermissionError:
+            return json_bytes({"error": "未登录"}, 401) + (None, None, None)
+        ref = req.query.get("rpt_no") or req.query.get("ref") or req.query.get("gate_no") or req.query.get("job_no") or ""
+        try:
+            return json_bytes(gate.report_detail(ref)) + (None, None, None)
+        except ValueError as exc:
+            return json_bytes({"error": str(exc)}, 400) + (None, None, None)
+    if method == "GET" and path == "/api/gate/job-audit":
+        try:
+            require_login(req)
+        except PermissionError:
+            return json_bytes({"error": "未登录"}, 401) + (None, None, None)
+        job_no = req.query.get("job_no") or "JOB-01"
+        try:
+            return json_bytes(gate.job_audit(job_no)) + (None, None, None)
+        except ValueError as exc:
+            return json_bytes({"error": str(exc)}, 400) + (None, None, None)
+    if method == "GET" and path in ("/api/gate/seal-appendix", "/api/gate/appendix", "/api/seals/appendix"):
+        try:
+            require_login(req)
+        except PermissionError:
+            return json_bytes({"error": "未登录"}, 401) + (None, None, None)
+        return json_bytes(gate.seal_appendix()) + (None, None, None)
+    if method == "POST" and path in (
+        "/api/gate/issue-report-pass",
+        "/api/reports/pass",
+        "/api/reports/issue-pass",
+    ):
+        try:
+            user = require_login(req)
+        except PermissionError:
+            return json_bytes({"error": "未登录"}, 401) + (None, None, None)
+        if user.get("role") != "dispatcher":
+            return json_bytes({"error": "只读账号不可写"}, 403) + (None, None, None)
+        try:
+            item = gate.issue_report_pass(body or {}, user["username"])
+        except ValueError as exc:
+            payload = {"error": str(exc)}
+            audit = getattr(exc, "audit", None)
+            if audit:
+                payload["audit"] = {
+                    "job_no": audit.get("job_no"),
+                    "reason": audit.get("reason"),
+                    "inner_unchecked": audit.get("inner_unchecked"),
+                    "inner_bad": audit.get("inner_bad"),
+                    "blank_members": audit.get("blank_members"),
+                    "effective_status": audit.get("effective_status"),
+                }
+            return json_bytes(payload, 400) + (None, None, None)
+        return json_bytes({"item": item}) + (None, None, None)
     if method == "GET" and path == "/api/nest/layout":
         try:
             require_login(req)
@@ -203,7 +278,7 @@ def handle(method: str, path: str, body: dict | None, cookies: dict, headers: di
             try:
                 item = svc.create_item(body or {}, user["username"])
             except ValueError as exc:
-                return json_bytes({"error": str(exc)}, 400) + (None, None, None)
+                return json_bytes(error_payload(exc), 400) + (None, None, None)
             return json_bytes({"item": item}) + (None, None, None)
         if path.startswith(base + "/") and path.endswith("/status") and method == "POST":
             try:
@@ -219,6 +294,6 @@ def handle(method: str, path: str, body: dict | None, cookies: dict, headers: di
             try:
                 item = svc.update_status(item_id, str((body or {}).get("status") or ""), user["username"])
             except ValueError as exc:
-                return json_bytes({"error": str(exc)}, 400) + (None, None, None)
+                return json_bytes(error_payload(exc), 400) + (None, None, None)
             return json_bytes({"item": item}) + (None, None, None)
     return 404, b"not found", "text/plain", None, None, None

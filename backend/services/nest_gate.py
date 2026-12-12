@@ -1,11 +1,17 @@
 # -*- coding: utf-8 -*-
-"""联读门闩 · 嵌套容器展开对抗。"""
+"""联读门闩 · 嵌套容器展开对抗。
+
+nestpack-06：所有跨表联读统一走 services.completeness 的缺检完备性审计，
+保证内层核验详情、展开对抗报告列表、封存放行附页三处口径与文案一致、
+状态互斥；写结论的并发串行控制也在 completeness 内完成。
+"""
 from __future__ import annotations
 
 from importlib import import_module
 from typing import Any
 
 from db import connect
+from services import completeness
 
 BUNDLE_CALLS = [
     ("pack_service", "pack_bundle"),
@@ -71,6 +77,32 @@ def triage() -> dict[str, Any]:
             ).fetchone()["c"]
         if bad:
             items.append({"kind": "未闭合", "ref": title, "text": "有" + str(bad) + "条失败、过深、伪装或未过"})
+
+    # nestpack-06：把“空白未检”的缺检单显式送进每个页面的阻断队列，
+    # 与报告列表/内层详情/封存附页使用同一段审计文案。
+    try:
+        appendix = completeness.seal_appendix()
+        for row in appendix["items"]:
+            if row["inner_unchecked"] > 0:
+                items.append({
+                    "kind": "缺检",
+                    "ref": "内层对象核验·" + str(row.get("job_no") or row["rpt_no"]),
+                    "text": row["reason"],
+                    "rpt_no": row["rpt_no"],
+                    "job_no": row.get("job_no"),
+                })
+            elif not row["citable"] and row["inner_bad"] > 0:
+                items.append({
+                    "kind": "核验未过",
+                    "ref": "内层对象核验·" + str(row.get("job_no") or row["rpt_no"]),
+                    "text": row["reason"],
+                    "rpt_no": row["rpt_no"],
+                    "job_no": row.get("job_no"),
+                })
+    except Exception:
+        # 阻断队列是辅助视图，不应因对账异常拖垮首屏
+        pass
+
     from services.rules import all_rule_entries
     for entry in all_rule_entries():
         items.append({"kind": "规则提示", "ref": entry["slug"], "text": entry["hint"]})
@@ -96,51 +128,87 @@ def board() -> dict[str, Any]:
         "rules": rules_bundle(),
         "bundles": bundles,
         "bundle_count": len(bundles),
+        "missing_gate": {
+            "detail_budget_ms": completeness.DETAIL_BUDGET_MS,
+            "block_status": completeness.STATUS_MISSING_BLOCK,
+            "void_status": completeness.STATUS_VOID,
+        },
     }
 
 
+# --- nestpack-06 三处一致的联读入口 -----------------------------------------
 def seal_check(rpt_no: str) -> dict[str, Any]:
+    """封存判断：以报告自身链路为作用域，缺检/不合格一律阻塞并给出统一说明。"""
     key = (rpt_no or "").strip()
     if not key:
         return {"status": "阻塞", "seal_ok": False, "reason": "要先点名一条展开对抗报告"}
-    with connect() as conn:
-        row = conn.execute("SELECT * FROM expand_reports WHERE rpt_no=?", (key,)).fetchone()
-        deep = conn.execute(
-            "SELECT gate_no, measured_depth, max_depth, status FROM depth_gates WHERE status IN ('嵌套过深','深度未过')"
-        ).fetchall()
-        bad_inner = conn.execute(
-            "SELECT object_no, status FROM inner_objects WHERE status IN ('内层伪装','循环嵌套','核验未过')"
-        ).fetchall()
-        sniff_bad = conn.execute(
-            "SELECT sniff_no, status FROM outer_sniffs WHERE status IN ('嗅探失败','外层未闭')"
-        ).fetchall()
+    audit = completeness.audit_report(key)
+    row = audit.get("report")
     if not row:
         return {"status": "阻塞", "seal_ok": False, "reason": "找不到报告号 " + key}
-    reasons = []
-    if row["status"] != "报告通过":
-        reasons.append("报告 " + key + " 当前是" + str(row["status"]) + "，不是报告通过")
-    if str(row["verdict"] or "") != "可封存":
-        reasons.append("报告结论不是可封存")
-    if float(row["score"] or 0) < 80:
-        reasons.append("对抗分低于 80")
-    if deep:
-        reasons.append("仍有 " + str(len(deep)) + " 条深度闸未过或嵌套过深")
-    if bad_inner:
-        reasons.append("仍有 " + str(len(bad_inner)) + " 条内层伪装、循环或核验未过")
-    if sniff_bad:
-        reasons.append("仍有 " + str(len(sniff_bad)) + " 条外层嗅探失败或未闭")
-    if reasons:
+    if audit["pass_allowed"] and audit["raw_pass"]:
         return {
-            "status": "阻塞",
-            "seal_ok": False,
-            "reason": "；".join(reasons),
-            "report": dict(row),
-            "open_depth": [dict(item) for item in deep],
-            "open_inner": [dict(item) for item in bad_inner],
+            "status": "已封存",
+            "seal_ok": True,
+            "reason": "报告通过且内层成员全部检满、无伪装/循环，深度闸与外层嗅探齐全，可以封存",
+            "report": row,
+            "audit": _audit_public(audit),
         }
     return {
-        "status": "已封存",
-        "seal_ok": True,
-        "reason": "报告通过且没有未处理的过深、伪装或未闭外层，可以封存",
-        "report": dict(row),
+        "status": "阻塞",
+        "seal_ok": False,
+        "reason": audit["reason"] or "报告未过，不得封存放行",
+        "report": row,
+        "audit": _audit_public(audit),
+        "open_inner": audit["bad_members"] + audit["blank_members"],
+        "open_depth": [audit["gate"]] if audit.get("gate") and not audit["gate_ok"] else [],
+        "open_sniff": [audit["sniff"]] if audit.get("sniff") and not audit["sniff_ok"] else [],
     }
+
+
+def _audit_public(audit: dict[str, Any]) -> dict[str, Any]:
+    """去掉体积较大的原始行，保留页面需要的对账字段。"""
+    return {
+        "job_no": audit.get("job_no"),
+        "gate_no": audit.get("gate_no"),
+        "rpt_no": audit.get("rpt_no"),
+        "inner_total": audit.get("inner_total"),
+        "inner_ok": audit.get("inner_ok"),
+        "inner_unchecked": audit.get("inner_unchecked"),
+        "inner_bad": audit.get("inner_bad"),
+        "blank_members": audit.get("blank_members"),
+        "bad_members": audit.get("bad_members"),
+        "gate_ok": audit.get("gate_ok"),
+        "sniff_ok": audit.get("sniff_ok"),
+        "complete": audit.get("complete"),
+        "pass_allowed": audit.get("pass_allowed"),
+        "pass_visible": audit.get("pass_visible"),
+        "effective_status": audit.get("effective_status"),
+        "block_kind": audit.get("block_kind"),
+        "reason": audit.get("reason"),
+    }
+
+
+def report_detail(ref: str) -> dict[str, Any]:
+    """展开报告详情：单请求聚合多层明细（首屏瀑布只发一次接口）。"""
+    return completeness.report_detail(ref)
+
+
+def job_audit(job_no: str) -> dict[str, Any]:
+    """内层对象核验详情：按作业返回逐成员三态与缺检说明。"""
+    return completeness.job_audit(job_no)
+
+
+def seal_appendix() -> dict[str, Any]:
+    """封存放行附页：逐报告对账与可引/圈号结论。"""
+    return completeness.seal_appendix()
+
+
+def issue_report_pass(body: dict[str, Any], actor: str) -> dict[str, Any]:
+    """并发安全的报告通过结论提交（作业串行闩锁 + IMMEDIATE 事务）。"""
+    return completeness.issue_pass_conclusion(body or {}, actor or "system")
+
+
+def reconcile_ledger() -> list[dict[str, Any]]:
+    """账实核对：驳回历史假绿主行、作废提前圈占的封存影子单。"""
+    return completeness.reconcile_ledger()

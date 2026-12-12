@@ -14,12 +14,25 @@
       <p id="session-banner" class="muted">加载会话…</p>
     </header>
     <div id="flash-bar" class="flash hidden"></div>
+
+    <section class="card">
+      <div class="card-head"><h2>缺检阻断对账（与内层核验边同口径，互斥展示）</h2><button type="button" id="btn-refresh-top">刷新对账</button></div>
+      <p class="muted">底层成员未检满前，本列表与封存放行附页一律只给缺检阻断说明，绝不并写报告通过态；检满齐备后才一同切为报告通过。</p>
+      <div id="block-board">加载中…</div>
+    </section>
+
+    <section class="card hidden" id="detail-card">
+      <div class="card-head"><h2>展开报告多层明细</h2><span id="detail-perf" class="muted"></span></div>
+      <div id="detail-box"></div>
+    </section>
+
     <section class="card">
       <div class="card-head"><h2>在册数据</h2><button type="button" id="btn-refresh">刷新</button></div>
       <div id="data-table"></div>
     </section>
     <section class="card">
       <h2>本步写入</h2>
+      <p class="muted">状态填“报告通过”时，服务端会先审计该报告对应作业的全部内层成员；尚有空白未检将整单驳回，不写主行、不涨计数。</p>
       <form id="action-form" class="grid-form" data-write-only>
         <label>报告号<input name="rpt_no" type="text" required /></label>
         <label>闸号<input name="gate_no" type="text" required /></label>

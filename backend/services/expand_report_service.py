@@ -6,6 +6,7 @@ from typing import Any
 
 from db import audit, connect, now_iso
 from services.policy import validate_status
+from services import completeness
 
 TABLE = "expand_reports"
 TITLE = "展开对抗报告"
@@ -21,6 +22,8 @@ def list_items(limit: int = 200) -> list[dict[str, Any]]:
         item = dict(row)
         item["brief"] = brief_line(item)
         out.append(item)
+    # nestpack-06：附加与内层核验边对齐的缺检对账摘要（互斥展示态）
+    completeness.annotate_report_rows(out)
     return out
 
 
@@ -52,6 +55,11 @@ def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
         except (TypeError, ValueError) as exc:
             raise ValueError(key + "必须是数字") from exc
     validate_status(TABLE, str(data.get("status") or ""))
+    if str(data.get("status") or "").strip() == "报告通过":
+        # nestpack-06 缺检闸门：通过结论必须过内层核验齐备性审计，
+        # 并走作业串行闩锁 + IMMEDIATE 事务的规范化主行写入；缺检整单驳回。
+        from services import completeness
+        return completeness.issue_pass_conclusion(data, actor)
     data["created_at"] = now_iso()
     data["updated_at"] = now_iso()
     data["actor"] = actor or "system"
@@ -79,6 +87,19 @@ def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:
     old = get_item(item_id)
     if not old:
         raise ValueError("记录不存在")
+    if str(status).strip() == "报告通过":
+        # 状态口翻转到报告通过同样过缺检闸门与串行主行口径
+        from services import completeness
+        return completeness.issue_pass_conclusion(
+            {
+                "rpt_no": old.get("rpt_no"),
+                "gate_no": old.get("gate_no"),
+                "score": old.get("score"),
+                "verdict": old.get("verdict"),
+                "note": "状态口提交报告通过：" + str(old.get("status") or "") + " -> 报告通过",
+            },
+            actor,
+        )
     with connect() as conn:
         conn.execute(
             "UPDATE " + TABLE + " SET status=?, updated_at=? WHERE id=?",

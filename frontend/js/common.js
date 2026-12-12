@@ -1,5 +1,6 @@
 window.NP = {
   tokenKey: "nestpack_token",
+  DETAIL_BUDGET_MS: 1200,
   getToken() { try { return sessionStorage.getItem(this.tokenKey) || ""; } catch (err) { return ""; } },
   setToken(token) {
     try {
@@ -12,6 +13,11 @@ window.NP = {
     const token = this.getToken();
     if (token) h["X-Nestpack-Token"] = token;
     return h;
+  },
+  esc(value) {
+    return String(value === null || value === undefined ? "" : value).replace(/[&<>"']/g, (ch) => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+    }[ch]));
   },
   wireChrome() {
     const btn = document.getElementById("btn-logout");
@@ -30,11 +36,49 @@ window.NP = {
   },
   chipForStatus(st) {
     const s = String(st || "");
-    const bad = ["嗅探失败", "外层未闭", "展开失败", "嵌套过深", "深度未过", "内层伪装", "循环嵌套", "核验未过", "报告未过", "阻塞", "失败"];
+    // 缺检/空白类与既有失败词同属阻断色；顺序上先判坏态，避免“未通过”被“通过”染绿
+    const bad = ["嗅探失败", "外层未闭", "展开失败", "截断", "嵌套过深", "深度未过", "内层伪装",
+      "循环嵌套", "核验未过", "报告未过", "缺检", "空白", "未检", "待检", "阻塞", "驳回", "作废", "失败"];
     const good = ["已嗅探", "已展开", "深度通过", "核验通过", "报告通过", "已封存", "在册", "可封存"];
-    if (bad.some((x) => s.indexOf(x) >= 0)) return '<span class="chip warn">' + s + "</span>";
-    if (good.some((x) => s.indexOf(x) >= 0)) return '<span class="chip ok">' + s + "</span>";
-    return '<span class="chip">' + s + "</span>";
+    if (bad.some((x) => s.indexOf(x) >= 0)) return '<span class="chip warn">' + this.esc(s) + "</span>";
+    if (good.some((x) => s.indexOf(x) >= 0)) return '<span class="chip ok">' + this.esc(s) + "</span>";
+    return '<span class="chip">' + this.esc(s) + "</span>";
+  },
+  memberChip(m) {
+    const state = m && m.member_state;
+    const raw = String((m && m.status) || "");
+    if (state === "ok" || raw === "核验通过") return '<span class="chip ok">核验通过</span>';
+    if (state === "bad") return this.chipForStatus(raw || "核验不合格");
+    const label = raw.trim() ? raw : "空白未检";
+    return '<span class="chip warn">' + this.esc(label) + "</span>";
+  },
+  // 互斥结论横幅：同一单子要么给通过态、要么给缺检阻断说明，严禁并写
+  auditBanner(audit) {
+    if (!audit) return "";
+    if (audit.pass_allowed && audit.pass_visible !== false && audit.raw_pass !== false) {
+      return '<div class="audit-banner ok" data-audit="pass">'
+        + '<span class="chip ok">报告通过</span>'
+        + '<span class="audit-text">内层成员已全部检满（' + (audit.inner_ok || 0)
+        + '/' + (audit.inner_total || 0) + '），无伪装/循环，深度闸与外层嗅探齐全，结论可封存。</span></div>';
+    }
+    // 链路已检满齐备、但报告通过结论尚未正式落库：只提示“可出具”，绝不写成缺检，也不预写通过
+    if (audit.pass_allowed && audit.pass_visible === false && audit.raw_pass === false) {
+      return '<div class="audit-banner ready" data-audit="ready">'
+        + '<span class="chip">核验齐备 · 待出结论</span>'
+        + '<span class="audit-ready-text">内层 ' + (audit.inner_ok || 0) + '/' + (audit.inner_total || 0)
+        + ' 已全部检满且无硬性不合格，深度闸与外层嗅探齐全；提交报告通过结论后，本详情、展开报告列表与封存附页将一同切为报告通过。</span></div>';
+    }
+    return '<div class="audit-banner block" data-audit="block">'
+      + '<span class="chip warn">缺检阻断</span>'
+      + '<span class="audit-text">' + this.esc(audit.reason || "内层对象核验尚有空白未齐，不得出具报告通过结论") + "</span></div>";
+  },
+  perfLine(clientMs, payload) {
+    const budget = (payload && payload.budget_ms) || this.DETAIL_BUDGET_MS;
+    const server = payload && typeof payload.server_elapsed_ms === "number" ? payload.server_elapsed_ms : null;
+    const over = clientMs > budget;
+    return '<div class="perf-line ' + (over ? "perf-bad" : "perf-ok") + '">首屏明细瀑布 '
+      + clientMs + " ms" + (server !== null ? "（服务端 " + server + " ms）" : "")
+      + " · 性能预算 " + budget + " ms · " + (over ? "越界超时" : "未越界") + "</div>";
   },
   async boot(title) {
     this.wireChrome();
@@ -50,6 +94,7 @@ window.NP = {
       });
     }
     this.renderChainHint();
+    return me;
   },
   renderChainHint() {
     const box = document.getElementById("triage-hint");
@@ -60,14 +105,14 @@ window.NP = {
         return;
       }
       box.innerHTML = "<p class=\"muted\">共 " + data.count + " 条</p><ul>" +
-        data.items.slice(0, 12).map((item) => "<li>" + this.chipForStatus(item.kind) + " " + item.ref + " · " + item.text + "</li>").join("") +
+        data.items.slice(0, 12).map((item) => "<li>" + this.chipForStatus(item.kind) + " " + this.esc(item.ref) + " · " + this.esc(item.text) + "</li>").join("") +
         "</ul>";
     }).catch((err) => { box.textContent = err.message || String(err); });
   },
   renderReadiness(el, readiness) {
     if (!el || !readiness) return;
-    el.innerHTML = "<p>" + (readiness.summary_zh || "") + "</p>" + (readiness.checks || []).map((c) =>
-      '<div class="chip ' + (c.ok ? "ok" : "warn") + '">' + c.title + "：" + (c.ok ? "可继续" : "阻断") + '</div> <span class="muted">' + c.detail + "</span><br/>"
+    el.innerHTML = "<p>" + this.esc(readiness.summary_zh || "") + "</p>" + (readiness.checks || []).map((c) =>
+      '<div class="chip ' + (c.ok ? "ok" : "warn") + '">' + this.esc(c.title) + "：" + (c.ok ? "可继续" : "阻断") + '</div> <span class="muted">' + this.esc(c.detail) + "</span><br/>"
     ).join("");
   },
   async get(url) {
@@ -100,7 +145,7 @@ window.NP = {
       rows.map((row) => "<tr>" + keys.map((k) => {
         if (k === "status") return "<td>" + NP.chipForStatus(row[k]) + "</td>";
         const val = row[k];
-        return "<td>" + (val === undefined || val === null ? "" : val) + "</td>";
+        return "<td>" + (val === undefined || val === null ? "" : NP.esc(val)) + "</td>";
       }).join("") + "</tr>").join("") + "</tbody></table>";
   },
   flash(msg, err) {
